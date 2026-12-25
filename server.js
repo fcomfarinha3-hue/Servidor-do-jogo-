@@ -42,7 +42,7 @@ const nomeSala = v => String(v || "").toLowerCase().replace(/[^a-z0-9_.-]/g, "")
 
 function limparPresenca(p) {
   p = p && typeof p === "object" ? p : {};
-  const pc = Array.isArray(p.pc) ? p.pc.slice(0, 6).map(x => num(x, 0, 8)) : [0, 0, 0, 0, 0, 0];
+  const pc = Array.isArray(p.pc) ? p.pc.slice(0, 6).map(x => num(x, 0, 9)) : [0, 0, 0, 0, 0, 0];
   return { x: num(p.x, 0, 3200), y: num(p.y, 0, 3200), n: str(p.n, 16), id: str(p.id, 8), lv: num(p.lv, 1, 999, 1), k: num(p.k, 0, 4), pv: num(p.pv, 0, 1, 0), pc };
 }
 function limparItem(d) {
