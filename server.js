@@ -43,7 +43,7 @@ const nomeSala = v => String(v || "").toLowerCase().replace(/[^a-z0-9_.-]/g, "")
 function limparPresenca(p) {
   p = p && typeof p === "object" ? p : {};
   const pc = Array.isArray(p.pc) ? p.pc.slice(0, 6).map(x => num(x, 0, 9)) : [0, 0, 0, 0, 0, 0];
-  return { x: num(p.x, 0, 3200), y: num(p.y, 0, 3200), n: str(p.n, 16), id: str(p.id, 8), lv: num(p.lv, 1, 999, 1), k: num(p.k, 0, 4), pv: num(p.pv, 0, 1, 0), pc };
+  return { x: num(p.x, 0, 5000), y: num(p.y, 0, 5000), n: str(p.n, 16), id: str(p.id, 8), lv: num(p.lv, 1, 999, 1), k: num(p.k, 0, 4), pv: num(p.pv, 0, 1, 0), pc };
 }
 function limparItem(d) {
   if (!d || typeof d !== "object") return null;
@@ -83,6 +83,25 @@ function aplicarAdm(s, p) {
   if (!s.data.adm && /adm/i.test(p.n || "")) p.n = "Jogador"; // o nome ADM é reservado
   return p;
 }
+// ===== BANIMENTOS (só o ADM cria/remove). Guardados em bans.json (se o disco permitir) =====
+const ARQ_BANS = path.join(__dirname, "bans.json");
+let bans = []; // { id, n, ip, ate (ms, 0 = permanente), m }
+try { bans = JSON.parse(fs.readFileSync(ARQ_BANS, "utf8")).filter(b => b && typeof b === "object"); } catch (e) { bans = []; }
+const salvarBans = () => { try { fs.writeFileSync(ARQ_BANS, JSON.stringify(bans)); } catch (e) {} };
+const limparBans = () => { const a = Date.now(); const n = bans.length; bans = bans.filter(b => !b.ate || b.ate > a); if (bans.length !== n) salvarBans(); };
+const ipDe = s => String((s.handshake.headers["x-forwarded-for"] || s.handshake.address || "")).split(",")[0].trim();
+const minusc = x => String(x || "").trim().toLowerCase();
+function banDe(id, nome, ip) {
+  limparBans();
+  return bans.find(b => (b.id && id && b.id === id) || (b.ip && ip && b.ip === ip) || (b.n && nome && minusc(b.n) === minusc(nome))) || null;
+}
+function expulsarSeBanido(s, id, nome) {
+  const b = banDe(id, nome, ipDe(s));
+  if (!b || s.data.adm) return false;
+  s.emit("banido", { ate: b.ate || 0, m: b.m || "" });
+  setTimeout(() => { try { s.disconnect(true); } catch (e) {} }, 150);
+  return true;
+}
 const agenda = new Map(); // sala -> timer (junta várias presenças em um envio)
 function enviarPeers(sala) {
   if (agenda.has(sala)) return;
@@ -108,6 +127,7 @@ io.on("connection", s => {
 
   s.on("entrar", info => {
     if (limite()) return;
+    if (expulsarSeBanido(s, limparPresenca({ n: info && info.n, id: info && info.id }).id, info && info.n)) return;
     const sala = "mundo"; // mundo único: todo mundo na mesma sala
     if (s.data.sala) sair(s);
     if (!salas.has(sala)) salas.set(sala, new Map());
@@ -120,7 +140,9 @@ io.on("connection", s => {
   s.on("presence", p => {
     if (limite() || !s.data.sala) return;
     const m = salas.get(s.data.sala); if (!m) return;
-    m.set(s.id, aplicarAdm(s, limparPresenca(p))); enviarPeers(s.data.sala);
+    const pp = limparPresenca(p);
+    if (expulsarSeBanido(s, pp.id, pp.n)) return;
+    m.set(s.id, aplicarAdm(s, pp)); enviarPeers(s.data.sala);
   });
   s.on("evento", msg => {
     if (limite() || !s.data.sala || !msg) return;
@@ -144,6 +166,39 @@ io.on("connection", s => {
     const sala = s.data.sala, m = sala && salas.get(sala);
     if (m && m.get(s.id)) { m.get(s.id).adm = 1; enviarPeers(sala); }
     r({ ok: true });
+  });
+  const soAdm = cb => { if (!s.data.adm) { if (typeof cb === "function") cb({ ok: false, m: "Só o ADM pode fazer isso." }); return false; } return true; };
+  s.on("ban", (d, cb) => {
+    const r = typeof cb === "function" ? cb : () => {};
+    if (!soAdm(cb)) return;
+    const nome = String((d && d.nome) || "").trim().slice(0, 16);
+    const min = Math.max(0, Math.min(525600 * 5, Math.round(Number(d && d.min) || 0)));
+    const motivo = String((d && d.motivo) || "").slice(0, 60);
+    if (!nome) return r({ ok: false, m: "Digite o nome do jogador." });
+    if (/adm/i.test(nome)) return r({ ok: false, m: "Não dá pra banir o ADM." });
+    const ate = min ? Date.now() + min * 60000 : 0;
+    let achou = 0;
+    for (const [, sala] of salas) for (const [pid, pr] of sala) {
+      if (minusc(pr.n) === minusc(nome)) {
+        const alvo = io.sockets.sockets.get(pid);
+        if (alvo && alvo.id !== s.id) { bans.push({ id: pr.id || "", n: pr.n, ip: ipDe(alvo), ate, m: motivo }); achou++; alvo.emit("banido", { ate, m: motivo }); setTimeout(() => { try { alvo.disconnect(true); } catch (e) {} }, 150); }
+      }
+    }
+    if (!achou) bans.push({ id: "", n: nome, ip: "", ate, m: motivo }); // offline: bloqueia pelo nome
+    salvarBans();
+    r({ ok: true, m: achou ? "Banido e expulso agora." : "Jogador offline: bloqueado pelo nome." });
+  });
+  s.on("unban", (d, cb) => {
+    const r = typeof cb === "function" ? cb : () => {};
+    if (!soAdm(cb)) return;
+    const k = Number(d && d.i);
+    if (Number.isInteger(k) && k >= 0 && k < bans.length) { bans.splice(k, 1); salvarBans(); r({ ok: true }); } else r({ ok: false, m: "Ban não encontrado." });
+  });
+  s.on("bans", (d, cb) => {
+    const r = typeof cb === "function" ? cb : () => {};
+    if (!soAdm(cb)) return;
+    limparBans();
+    r({ ok: true, lista: bans.map((b, i) => ({ i, n: b.n, ate: b.ate, m: b.m })) });
   });
   s.on("disconnect", () => { if (admSock === s.id) admSock = null; sair(s); });
 });
