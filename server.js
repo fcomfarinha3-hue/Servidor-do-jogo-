@@ -75,8 +75,10 @@ function limparEvento(t, d) {
 
 // ===== ADM: um único administrador, confirmado por código secreto (variável de ambiente ADM_CODE no Render) =====
 const crypto = require("crypto");
-const ADM_CODE = String(process.env.ADM_CODE || "");
-let admSock = null;
+// Até 3 ADMs: ADM_CODE pode ter até 3 códigos separados por vírgula (ex.: codigoA,codigoB,codigoC).
+// Cada código vale para UM ADM por vez. Quem não tem código não vira ADM.
+const ADM_CODES = String(process.env.ADM_CODE || "").split(",").map(x => x.trim()).filter(Boolean).slice(0, 3);
+const admPorCodigo = new Map(); // índice do código -> socket.id
 const igual = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 function aplicarAdm(s, p) {
   p.adm = s.data.adm ? 1 : 0;
@@ -155,14 +157,16 @@ io.on("connection", s => {
     const r = typeof cb === "function" ? cb : () => {};
     const agora = Date.now();
     if ((s.data.admBloq || 0) > agora) return r({ ok: false, m: "Muitas tentativas. Espere um pouco." });
-    if (!ADM_CODE) return r({ ok: false, m: "O ADM não está configurado no servidor (falta ADM_CODE no Render)." });
-    if (typeof code !== "string" || code.length > 64 || !igual(code, ADM_CODE)) {
+    if (!ADM_CODES.length) return r({ ok: false, m: "O ADM não está configurado no servidor (falta ADM_CODE no Render)." });
+    const idx = (typeof code === "string" && code.length <= 64) ? ADM_CODES.findIndex(c => igual(code, c)) : -1;
+    if (idx < 0) {
       s.data.admFalhas = (s.data.admFalhas || 0) + 1;
       if (s.data.admFalhas >= 5) { s.data.admBloq = agora + 60000; s.data.admFalhas = 0; }
       return r({ ok: false, m: "Código inválido." });
     }
-    if (admSock && admSock !== s.id && io.sockets.sockets.get(admSock)) return r({ ok: false, m: "Já existe um ADM online. Só pode haver um." });
-    admSock = s.id; s.data.adm = true;
+    const dono = admPorCodigo.get(idx);
+    if (dono && dono !== s.id && io.sockets.sockets.get(dono)) return r({ ok: false, m: "Esse código já está em uso por outro ADM online." });
+    admPorCodigo.set(idx, s.id); s.data.adm = true; s.data.admIdx = idx;
     const sala = s.data.sala, m = sala && salas.get(sala);
     if (m && m.get(s.id)) { m.get(s.id).adm = 1; enviarPeers(sala); }
     r({ ok: true });
@@ -200,7 +204,7 @@ io.on("connection", s => {
     limparBans();
     r({ ok: true, lista: bans.map((b, i) => ({ i, n: b.n, ate: b.ate, m: b.m })) });
   });
-  s.on("disconnect", () => { if (admSock === s.id) admSock = null; sair(s); });
+  s.on("disconnect", () => { for (const [k, sid] of admPorCodigo) if (sid === s.id) admPorCodigo.delete(k); sair(s); });
 });
 
 servidor.listen(PORT, () => console.log("Reinos Online na porta " + PORT));
