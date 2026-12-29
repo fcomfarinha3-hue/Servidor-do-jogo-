@@ -75,8 +75,8 @@ function limparEvento(t, d) {
 
 // ===== ADM: um único administrador, confirmado por código secreto (variável de ambiente ADM_CODE no Render) =====
 const crypto = require("crypto");
-// Até 3 ADMs: ADM_CODE pode ter até 3 códigos separados por vírgula (ex.: codigoA,codigoB,codigoC).
-// Cada código vale para UM ADM por vez. Quem não tem código não vira ADM.
+// Até 3 ADMs: ADM_CODE pode ter até 4 códigos separados por vírgula (ex.: codigoA,codigoB,codigoC).
+// Cada código vale para todos os ADM por vez. Quem não tem código não vira ADM.
 const ADM_CODES = String(process.env.ADM_CODE || "").split(",").map(x => x.trim()).filter(Boolean).slice(0, 3);
 const admPorCodigo = new Map(); // índice do código -> socket.id
 const igual = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
