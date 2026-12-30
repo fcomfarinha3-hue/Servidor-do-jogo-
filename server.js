@@ -42,8 +42,8 @@ const nomeSala = v => String(v || "").toLowerCase().replace(/[^a-z0-9_.-]/g, "")
 
 function limparPresenca(p) {
   p = p && typeof p === "object" ? p : {};
-  const pc = Array.isArray(p.pc) ? p.pc.slice(0, 6).map(x => num(x, 0, 9)) : [0, 0, 0, 0, 0, 0];
-  return { x: num(p.x, 0, 5000), y: num(p.y, 0, 5000), n: str(p.n, 16), id: str(p.id, 8), lv: num(p.lv, 1, 999, 1), k: num(p.k, 0, 4), pv: num(p.pv, 0, 1, 0), pc };
+  const pc = Array.isArray(p.pc) ? p.pc.slice(0, 6).map(x => num(x, 0, 10)) : [0, 0, 0, 0, 0, 0];
+  return { x: num(p.x, 0, 7000), y: num(p.y, 0, 7000), n: str(p.n, 16), id: str(p.id, 8), lv: num(p.lv, 1, 999, 1), k: num(p.k, 0, 4), pv: num(p.pv, 0, 1, 0), pt: str(p.pt, 10).replace(/[^A-Za-z0-9]/g, ""), pc };
 }
 function limparItem(d) {
   if (!d || typeof d !== "object") return null;
@@ -75,13 +75,15 @@ function limparEvento(t, d) {
 
 // ===== ADM: um único administrador, confirmado por código secreto (variável de ambiente ADM_CODE no Render) =====
 const crypto = require("crypto");
-// Até 4 ADMs: ADM_CODE pode ter até 4 códigos separados por vírgula (ex.: codigoA,codigoB,codigoC,códigoD).
-// Cada código vale para todos os ADM por vez. Quem não tem código não vira ADM.
+// Até 4 ADMs: ADM_CODE pode ter até 3 códigos separados por vírgula (ex.: codigoA,codigoB,codigoC).
+// Cada código vale para UM ADM por vez. Quem não tem código não vira ADM.
 const ADM_CODES = String(process.env.ADM_CODE || "").split(",").map(x => x.trim()).filter(Boolean).slice(0, 4);
 const admPorCodigo = new Map(); // índice do código -> socket.id
 const igual = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 function aplicarAdm(s, p) {
+  s.data.pid = p.id; s.data.pn = p.n;
   p.adm = s.data.adm ? 1 : 0;
+  p.ti = (s.data.deus || ehCamp(p.id)) ? 1 : 0;
   if (!s.data.adm && /adm/i.test(p.n || "")) p.n = "Jogador"; // o nome ADM é reservado
   return p;
 }
@@ -103,6 +105,62 @@ function expulsarSeBanido(s, id, nome) {
   s.emit("banido", { ate: b.ate || 0, m: b.m || "" });
   setTimeout(() => { try { s.disconnect(true); } catch (e) {} }, 150);
   return true;
+}
+// ===== TORNEIO 2v2 (o servidor decide quem venceu) + campeões "Deus do PvP" =====
+const ARQ_CAMP = path.join(__dirname, "campeoes.json");
+let campeoes = [];
+try { campeoes = JSON.parse(fs.readFileSync(ARQ_CAMP, "utf8")).filter(Boolean); } catch (e) { campeoes = []; }
+const salvarCamp = () => { try { fs.writeFileSync(ARQ_CAMP, JSON.stringify(campeoes)); } catch (e) {} };
+const ehCamp = id => !!id && campeoes.some(c => c.id === id);
+const TN = { estado: "fechado", fila: [], restantes: [], atual: null, timer: null, num: 0 };
+const tEmit = d => io.to("mundo").emit("evento", { t: "torneio", d, peer: "server" });
+const tEstado = () => ({ k: "estado", estado: TN.estado, fila: TN.fila.map(f => ({ id: f.id, n: f.n })), camp: campeoes.map(c => ({ id: c.id, n: c.n, pc: c.pc, k: c.k })) });
+const vivoSock = f => !!io.sockets.sockets.get(f.sid);
+function tResetar() { clearTimeout(TN.timer); TN.estado = "fechado"; TN.fila = []; TN.restantes = []; TN.atual = null; TN.num = 0; }
+function tPartida() {
+  if (TN.restantes.length <= 1) return tFim(TN.restantes[0] || []);
+  const a = TN.restantes.shift(), b = TN.restantes.shift();
+  const todos = [...a, ...b];
+  TN.atual = { a, b, vivos: new Set(todos.map(x => x.sid)), final: TN.restantes.length === 0 };
+  tEmit({ k: "partida", a: a.map(x => x.id), b: b.map(x => x.id), final: TN.atual.final, n: ++TN.num });
+  TN.timer = setTimeout(tTempo, 200000);
+}
+function tLado(l) { return TN.atual[l].some(x => TN.atual.vivos.has(x.sid)); }
+function tEncerrar(lado) {
+  clearTimeout(TN.timer);
+  const venc = TN.atual[lado];
+  TN.restantes.push(venc);
+  tEmit({ k: "resultado", venceu: venc.map(x => x.id) });
+  TN.atual = null;
+  setTimeout(tPartida, 9000);
+}
+function tCheca() { if (!TN.atual) return; const A = tLado("a"), B = tLado("b"); if (A && B) return; tEncerrar(A ? "a" : "b"); }
+function tTempo() { if (!TN.atual) return; const n = l => TN.atual[l].filter(x => TN.atual.vivos.has(x.sid)).length, a = n("a"), b = n("b"); tEncerrar(a > b ? "a" : b > a ? "b" : (Math.random() < .5 ? "a" : "b")); }
+function tFim(venc) {
+  TN.estado = "fim";
+  for (const w of venc) {
+    if (!ehCamp(w.id)) campeoes.push({ id: w.id, n: w.n, pc: w.pc, k: w.k });
+    const so = io.sockets.sockets.get(w.sid); if (so) so.data.deus = true;
+  }
+  if (campeoes.length > 30) campeoes = campeoes.slice(-30);
+  salvarCamp();
+  tEmit({ k: "fim", vencedores: venc.map(x => x.id) });
+  tEmit({ k: "premio", ids: venc.map(x => x.id) });
+  const sala = salas.get("mundo"); if (sala) { for (const w of venc) { const pr = sala.get(w.sid); if (pr) pr.ti = 1; } enviarPeers("mundo"); }
+  setTimeout(() => { tResetar(); tEmit(tEstado()); }, 20000);
+}
+function tIniciar(teste) {
+  const f = TN.fila.filter(vivoSock);
+  let times = [];
+  if (teste) { if (f.length < 2) return "Precisa de 2 jogadores na fila."; times = [[f[0]], [f[1]]]; }
+  else {
+    if (f.length < 4) return "Precisa de pelo menos 4 jogadores (2 duplas). Use o modo teste (1 contra 1) com 2 jogadores.";
+    const e = f.slice().sort(() => Math.random() - .5);
+    for (let i = 0; i + 1 < e.length; i += 2) times.push([e[i], e[i + 1]]);
+  }
+  TN.restantes = times; TN.estado = "luta"; TN.num = 0;
+  tEmit(tEstado()); tPartida();
+  return "";
 }
 const agenda = new Map(); // sala -> timer (junta várias presenças em um envio)
 function enviarPeers(sala) {
@@ -171,6 +229,24 @@ io.on("connection", s => {
     if (m && m.get(s.id)) { m.get(s.id).adm = 1; enviarPeers(sala); }
     r({ ok: true });
   });
+  const tAck = cb => (typeof cb === "function" ? cb : () => {});
+  s.on("t_estado", (d, cb) => tAck(cb)(tEstado()));
+  s.on("t_fila", (d, cb) => {
+    const r = tAck(cb);
+    if (TN.estado !== "inscricoes") return r({ ok: false, m: "As inscrições não estão abertas." });
+    TN.fila = TN.fila.filter(f => f.sid !== s.id);
+    if (d && d.entrar) {
+      const pp = limparPresenca({ n: s.data.pn, id: s.data.pid, pc: d && d.pc, k: d && d.k });
+      if (!pp.id) return r({ ok: false, m: "Entre no mundo primeiro." });
+      TN.fila.push({ sid: s.id, id: pp.id, n: pp.n, pc: pp.pc, k: pp.k });
+    }
+    tEmit(tEstado()); r({ ok: true });
+  });
+  s.on("t_morri", () => { if (TN.atual && TN.atual.vivos.has(s.id)) { TN.atual.vivos.delete(s.id); tCheca(); } });
+  s.on("t_abrir", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); tResetar(); TN.estado = "inscricoes"; tEmit(tEstado()); r({ ok: true }); });
+  s.on("t_cancelar", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); tResetar(); tEmit({ k: "cancelado" }); tEmit(tEstado()); r({ ok: true }); });
+  s.on("t_iniciar", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); if (TN.estado !== "inscricoes") return r({ ok: false, m: "Abra as inscrições primeiro." }); const e = tIniciar(!!(d && d.teste)); r(e ? { ok: false, m: e } : { ok: true }); });
+  s.on("t_limpar", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); campeoes = []; salvarCamp(); tEmit(tEstado()); r({ ok: true }); });
   const soAdm = cb => { if (!s.data.adm) { if (typeof cb === "function") cb({ ok: false, m: "Só o ADM pode fazer isso." }); return false; } return true; };
   s.on("ban", (d, cb) => {
     const r = typeof cb === "function" ? cb : () => {};
@@ -204,7 +280,7 @@ io.on("connection", s => {
     limparBans();
     r({ ok: true, lista: bans.map((b, i) => ({ i, n: b.n, ate: b.ate, m: b.m })) });
   });
-  s.on("disconnect", () => { for (const [k, sid] of admPorCodigo) if (sid === s.id) admPorCodigo.delete(k); sair(s); });
+  s.on("disconnect", () => { TN.fila = TN.fila.filter(f => f.sid !== s.id); if (TN.atual && TN.atual.vivos.has(s.id)) { TN.atual.vivos.delete(s.id); tCheca(); } for (const [k, sid] of admPorCodigo) if (sid === s.id) admPorCodigo.delete(k); sair(s); });
 });
 
 servidor.listen(PORT, () => console.log("Reinos Online na porta " + PORT));
