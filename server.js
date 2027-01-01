@@ -248,6 +248,34 @@ io.on("connection", s => {
   s.on("t_iniciar", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); if (TN.estado !== "inscricoes") return r({ ok: false, m: "Abra as inscrições primeiro." }); const e = tIniciar(!!(d && d.teste)); r(e ? { ok: false, m: e } : { ok: true }); });
   s.on("t_limpar", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); campeoes = []; salvarCamp(); tEmit(tEstado()); r({ ok: true }); });
   const soAdm = cb => { if (!s.data.adm) { if (typeof cb === "function") cb({ ok: false, m: "Só o ADM pode fazer isso." }); return false; } return true; };
+  // Teleporte de jogadores (só ADM). Só o servidor manda o comando "admtp"; clientes não conseguem forjar esse evento.
+  s.on("adm_tp", (d, cb) => {
+    const r = typeof cb === "function" ? cb : () => {};
+    if (!soAdm(cb)) return;
+    const sala = salas.get("mundo");
+    if (!sala) return r({ ok: false, m: "Sem jogadores online." });
+    const eu = sala.get(s.id);
+    const cl = v2 => Math.max(0, Math.min(7000, Math.round(Number(v2) || 0)));
+    const mandar = (sid, pr, x, y) => { const so = io.sockets.sockets.get(sid); if (so && so.id !== s.id) so.emit("evento", { t: "admtp", d: { id: pr.id, x, y }, peer: "server" }); };
+    const modo = String((d && d.modo) || "");
+    if (modo === "todos") {
+      let n = 0;
+      for (const [sid, pr] of sala) { if (sid === s.id) continue; mandar(sid, pr, cl(d.x), cl(d.y)); n++; }
+      return r({ ok: true, m: n + " jogador(es) teleportado(s)." });
+    }
+    const idp = String((d && d.id) || "").slice(0, 8);
+    let alvo = null;
+    for (const [sid, pr] of sala) if (pr.id === idp && sid !== s.id) { alvo = { sid, pr }; break; }
+    if (!alvo) return r({ ok: false, m: "Jogador não encontrado (saiu do jogo?)." });
+    if (modo === "ir") return r({ ok: true, x: alvo.pr.x, y: alvo.pr.y, m: "Indo até " + alvo.pr.n });
+    if (modo === "trazer") {
+      if (!eu) return r({ ok: false, m: "Sua posição ainda não chegou ao servidor. Ande um pouco e tente de novo." });
+      mandar(alvo.sid, alvo.pr, cl(eu.x), cl(eu.y + 24));
+      return r({ ok: true, m: alvo.pr.n + " foi trazido até você." });
+    }
+    if (modo === "xy") { mandar(alvo.sid, alvo.pr, cl(d.x), cl(d.y)); return r({ ok: true, m: alvo.pr.n + " foi teleportado." }); }
+    r({ ok: false, m: "Modo inválido." });
+  });
   s.on("ban", (d, cb) => {
     const r = typeof cb === "function" ? cb : () => {};
     if (!soAdm(cb)) return;
