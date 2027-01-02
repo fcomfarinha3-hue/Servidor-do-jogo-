@@ -276,6 +276,23 @@ io.on("connection", s => {
     if (modo === "xy") { mandar(alvo.sid, alvo.pr, cl(d.x), cl(d.y)); return r({ ok: true, m: alvo.pr.n + " foi teleportado." }); }
     r({ ok: false, m: "Modo inválido." });
   });
+  // Dar níveis a um jogador escolhido (só ADM). O comando "admlv" só sai do servidor.
+  s.on("adm_lv", (d, cb) => {
+    const r = typeof cb === "function" ? cb : () => {};
+    if (!soAdm(cb)) return;
+    const sala = salas.get("mundo");
+    if (!sala) return r({ ok: false, m: "Sem jogadores online." });
+    const qtd = Math.max(1, Math.min(50, Math.round(Number(d && d.q) || 0)));
+    const idp = String((d && d.id) || "").slice(0, 8);
+    for (const [sid, pr] of sala) {
+      if (pr.id !== idp) continue;
+      const so = io.sockets.sockets.get(sid);
+      if (!so) break;
+      so.emit("evento", { t: "admlv", d: { id: pr.id, q: qtd }, peer: "server" });
+      return r({ ok: true, m: pr.n + " recebeu +" + qtd + " nível(is)." });
+    }
+    r({ ok: false, m: "Jogador não encontrado (saiu do jogo?)." });
+  });
   s.on("ban", (d, cb) => {
     const r = typeof cb === "function" ? cb : () => {};
     if (!soAdm(cb)) return;
