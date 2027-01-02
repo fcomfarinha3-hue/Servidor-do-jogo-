@@ -43,7 +43,7 @@ const nomeSala = v => String(v || "").toLowerCase().replace(/[^a-z0-9_.-]/g, "")
 function limparPresenca(p) {
   p = p && typeof p === "object" ? p : {};
   const pc = Array.isArray(p.pc) ? p.pc.slice(0, 6).map(x => num(x, 0, 10)) : [0, 0, 0, 0, 0, 0];
-  return { x: num(p.x, 0, 7000), y: num(p.y, 0, 7000), n: str(p.n, 16), id: str(p.id, 8), lv: num(p.lv, 1, 999, 1), k: num(p.k, 0, 4), pv: num(p.pv, 0, 1, 0), pt: str(p.pt, 10).replace(/[^A-Za-z0-9]/g, ""), pc };
+  return { x: num(p.x, 0, 7000), y: num(p.y, 0, 7000), n: str(p.n, 16), id: str(p.id, 8), lv: num(p.lv, 1, 999, 1), k: num(p.k, 0, 4), pv: num(p.pv, 0, 1, 0), em: num(p.em, 0, 12, 0), pt: str(p.pt, 10).replace(/[^A-Za-z0-9]/g, ""), pc };
 }
 function limparItem(d) {
   if (!d || typeof d !== "object") return null;
@@ -84,6 +84,7 @@ function aplicarAdm(s, p) {
   s.data.pid = p.id; s.data.pn = p.n;
   p.adm = s.data.adm ? 1 : 0;
   p.ti = (s.data.deus || ehCamp(p.id)) ? 1 : 0;
+  { const gg = guildaDe(p.id); p.gt = gg ? gg.tag : ""; p.ge = gg ? gg.emb : -1; }
   if (!s.data.adm && /adm/i.test(p.n || "")) p.n = "Jogador"; // o nome ADM é reservado
   return p;
 }
@@ -161,6 +162,23 @@ function tIniciar(teste) {
   TN.restantes = times; TN.estado = "luta"; TN.num = 0;
   tEmit(tEstado()); tPartida();
   return "";
+}
+// ===== GUILDAS (criação, convites, baú compartilhado, casa no Bairro das Guildas) =====
+const ARQ_G = path.join(__dirname, "guildas.json");
+let guildas = [];
+try { guildas = JSON.parse(fs.readFileSync(ARQ_G, "utf8")).filter(Boolean); } catch (e) { guildas = []; }
+const salvarG = () => { try { fs.writeFileSync(ARQ_G, JSON.stringify(guildas)); } catch (e) {} };
+const guildaDe = pid => (pid ? guildas.find(g => g.membros.some(m => m.id === pid)) : null);
+const gPub = g => ({ id: g.id, n: g.n, tag: g.tag, emb: g.emb, lider: g.lider, slot: g.slot, ouro: g.ouro, mats: g.mats, membros: g.membros.map(m => ({ id: m.id, n: m.n })) });
+const gLista = () => guildas.map(g => ({ id: g.id, n: g.n, tag: g.tag, emb: g.emb, slot: g.slot }));
+const convitesG = new Map();
+const G_MAX = 6, G_MEMBROS = 20;
+const gEmit = d => io.to("mundo").emit("evento", { t: "guilda", d, peer: "server" });
+function gAtualizaPres(pid) {
+  const sala = salas.get("mundo"); if (!sala) return;
+  const gg = guildaDe(pid);
+  for (const [, pr] of sala) if (pr.id === pid) { pr.gt = gg ? gg.tag : ""; pr.ge = gg ? gg.emb : -1; }
+  enviarPeers("mundo");
 }
 const agenda = new Map(); // sala -> timer (junta várias presenças em um envio)
 function enviarPeers(sala) {
@@ -248,84 +266,74 @@ io.on("connection", s => {
   s.on("t_iniciar", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); if (TN.estado !== "inscricoes") return r({ ok: false, m: "Abra as inscrições primeiro." }); const e = tIniciar(!!(d && d.teste)); r(e ? { ok: false, m: e } : { ok: true }); });
   s.on("t_limpar", (d, cb) => { const r = tAck(cb); if (!s.data.adm) return r({ ok: false, m: "Só o ADM." }); campeoes = []; salvarCamp(); tEmit(tEstado()); r({ ok: true }); });
   const soAdm = cb => { if (!s.data.adm) { if (typeof cb === "function") cb({ ok: false, m: "Só o ADM pode fazer isso." }); return false; } return true; };
-  // Teleporte de jogadores (só ADM). Só o servidor manda o comando "admtp"; clientes não conseguem forjar esse evento.
-  s.on("adm_tp", (d, cb) => {
-    const r = typeof cb === "function" ? cb : () => {};
-    if (!soAdm(cb)) return;
-    const sala = salas.get("mundo");
-    if (!sala) return r({ ok: false, m: "Sem jogadores online." });
-    const eu = sala.get(s.id);
-    const cl = v2 => Math.max(0, Math.min(7000, Math.round(Number(v2) || 0)));
-    const mandar = (sid, pr, x, y) => { const so = io.sockets.sockets.get(sid); if (so && so.id !== s.id) so.emit("evento", { t: "admtp", d: { id: pr.id, x, y }, peer: "server" }); };
-    const modo = String((d && d.modo) || "");
-    if (modo === "todos") {
-      let n = 0;
-      for (const [sid, pr] of sala) { if (sid === s.id) continue; mandar(sid, pr, cl(d.x), cl(d.y)); n++; }
-      return r({ ok: true, m: n + " jogador(es) teleportado(s)." });
-    }
-    const idp = String((d && d.id) || "").slice(0, 8);
-    let alvo = null;
-    for (const [sid, pr] of sala) if (pr.id === idp && sid !== s.id) { alvo = { sid, pr }; break; }
-    if (!alvo) return r({ ok: false, m: "Jogador não encontrado (saiu do jogo?)." });
-    if (modo === "ir") return r({ ok: true, x: alvo.pr.x, y: alvo.pr.y, m: "Indo até " + alvo.pr.n });
-    if (modo === "trazer") {
-      if (!eu) return r({ ok: false, m: "Sua posição ainda não chegou ao servidor. Ande um pouco e tente de novo." });
-      mandar(alvo.sid, alvo.pr, cl(eu.x), cl(eu.y + 24));
-      return r({ ok: true, m: alvo.pr.n + " foi trazido até você." });
-    }
-    if (modo === "xy") { mandar(alvo.sid, alvo.pr, cl(d.x), cl(d.y)); return r({ ok: true, m: alvo.pr.n + " foi teleportado." }); }
-    r({ ok: false, m: "Modo inválido." });
+  // ----- Guildas -----
+  const gAck = cb => (typeof cb === "function" ? cb : () => {});
+  s.on("g_lista", (d, cb) => gAck(cb)({ ok: true, lista: gLista() }));
+  s.on("g_info", (d, cb) => { const g = guildaDe(s.data.pid); gAck(cb)({ ok: true, g: g ? gPub(g) : null }); });
+  s.on("g_criar", (d, cb) => {
+    const r = gAck(cb), pid = s.data.pid, pn = s.data.pn;
+    if (!pid) return r({ ok: false, m: "Entre no mundo primeiro." });
+    if (guildaDe(pid)) return r({ ok: false, m: "Você já está em uma guilda." });
+    const n = String((d && d.n) || "").trim().replace(/\s+/g, " "), tag = String((d && d.tag) || "").trim().toUpperCase();
+    const emb = Math.max(0, Math.min(7, Math.round(Number(d && d.emb) || 0)));
+    if (!/^[\p{L}\p{N} ]{3,16}$/u.test(n)) return r({ ok: false, m: "Nome: de 3 a 16 letras ou números." });
+    if (!/^[A-Z0-9]{2,4}$/.test(tag)) return r({ ok: false, m: "Sigla: de 2 a 4 letras ou números." });
+    if (guildas.some(g => g.n.toLowerCase() === n.toLowerCase() || g.tag === tag)) return r({ ok: false, m: "Já existe uma guilda com esse nome ou sigla." });
+    if (guildas.length >= G_MAX) return r({ ok: false, m: "O Bairro das Guildas está cheio (6 guildas)." });
+    let slot = 0; while (guildas.some(g => g.slot === slot)) slot++;
+    const g = { id: "g" + Date.now().toString(36) + Math.floor(Math.random() * 1000).toString(36), n, tag, emb, lider: pid, slot, ouro: 0, mats: {}, membros: [{ id: pid, n: pn }] };
+    guildas.push(g); salvarG(); gAtualizaPres(pid); gEmit({ k: "lista", lista: gLista() });
+    r({ ok: true, g: gPub(g) });
   });
-  // Dar níveis a um jogador escolhido (só ADM). O comando "admlv" só sai do servidor.
-  s.on("adm_lv", (d, cb) => {
-    const r = typeof cb === "function" ? cb : () => {};
-    if (!soAdm(cb)) return;
-    const sala = salas.get("mundo");
+  s.on("g_convidar", (d, cb) => {
+    const r = gAck(cb), g = guildaDe(s.data.pid);
+    if (!g || g.lider !== s.data.pid) return r({ ok: false, m: "Só o líder convida." });
+    if (g.membros.length >= G_MEMBROS) return r({ ok: false, m: "A guilda está cheia." });
+    const alvoId = String((d && d.id) || "").slice(0, 8), sala = salas.get("mundo");
     if (!sala) return r({ ok: false, m: "Sem jogadores online." });
-    const qtd = Math.max(1, Math.min(50, Math.round(Number(d && d.q) || 0)));
-    const idp = String((d && d.id) || "").slice(0, 8);
     for (const [sid, pr] of sala) {
-      if (pr.id !== idp) continue;
-      const so = io.sockets.sockets.get(sid);
-      if (!so) break;
-      so.emit("evento", { t: "admlv", d: { id: pr.id, q: qtd }, peer: "server" });
-      return r({ ok: true, m: pr.n + " recebeu +" + qtd + " nível(is)." });
+      if (pr.id !== alvoId) continue;
+      if (guildaDe(pr.id)) return r({ ok: false, m: pr.n + " já está em uma guilda." });
+      const so = io.sockets.sockets.get(sid); if (!so) break;
+      convitesG.set(pr.id, { gid: g.id, ate: Date.now() + 90000 });
+      so.emit("evento", { t: "guilda", d: { k: "convite", para: pr.id, gid: g.id, gn: g.n, tag: g.tag, emb: g.emb, de: s.data.pn }, peer: "server" });
+      return r({ ok: true, m: "Convite enviado para " + pr.n + "." });
     }
-    r({ ok: false, m: "Jogador não encontrado (saiu do jogo?)." });
+    r({ ok: false, m: "Jogador não encontrado." });
   });
-  s.on("ban", (d, cb) => {
-    const r = typeof cb === "function" ? cb : () => {};
-    if (!soAdm(cb)) return;
-    const nome = String((d && d.nome) || "").trim().slice(0, 16);
-    const min = Math.max(0, Math.min(525600 * 5, Math.round(Number(d && d.min) || 0)));
-    const motivo = String((d && d.motivo) || "").slice(0, 60);
-    if (!nome) return r({ ok: false, m: "Digite o nome do jogador." });
-    if (/adm/i.test(nome)) return r({ ok: false, m: "Não dá pra banir o ADM." });
-    const ate = min ? Date.now() + min * 60000 : 0;
-    let achou = 0;
-    for (const [, sala] of salas) for (const [pid, pr] of sala) {
-      if (minusc(pr.n) === minusc(nome)) {
-        const alvo = io.sockets.sockets.get(pid);
-        if (alvo && alvo.id !== s.id) { bans.push({ id: pr.id || "", n: pr.n, ip: ipDe(alvo), ate, m: motivo }); achou++; alvo.emit("banido", { ate, m: motivo }); setTimeout(() => { try { alvo.disconnect(true); } catch (e) {} }, 150); }
-      }
-    }
-    if (!achou) bans.push({ id: "", n: nome, ip: "", ate, m: motivo }); // offline: bloqueia pelo nome
-    salvarBans();
-    r({ ok: true, m: achou ? "Banido e expulso agora." : "Jogador offline: bloqueado pelo nome." });
+  s.on("g_aceitar", (d, cb) => {
+    const r = gAck(cb), pid = s.data.pid, cv = convitesG.get(pid);
+    if (!pid || !cv || cv.ate < Date.now()) return r({ ok: false, m: "O convite expirou." });
+    const g = guildas.find(x => x.id === cv.gid);
+    if (!g) return r({ ok: false, m: "A guilda não existe mais." });
+    if (guildaDe(pid)) return r({ ok: false, m: "Você já está em uma guilda." });
+    if (g.membros.length >= G_MEMBROS) return r({ ok: false, m: "A guilda está cheia." });
+    g.membros.push({ id: pid, n: s.data.pn }); convitesG.delete(pid); salvarG(); gAtualizaPres(pid); gEmit({ k: "membros", gid: g.id });
+    r({ ok: true, g: gPub(g) });
   });
-  s.on("unban", (d, cb) => {
-    const r = typeof cb === "function" ? cb : () => {};
-    if (!soAdm(cb)) return;
-    const k = Number(d && d.i);
-    if (Number.isInteger(k) && k >= 0 && k < bans.length) { bans.splice(k, 1); salvarBans(); r({ ok: true }); } else r({ ok: false, m: "Ban não encontrado." });
+  const gSair = pid => {
+    const g = guildaDe(pid); if (!g) return;
+    g.membros = g.membros.filter(m => m.id !== pid);
+    if (!g.membros.length) guildas = guildas.filter(x => x !== g);
+    else if (g.lider === pid) g.lider = g.membros[0].id;
+    salvarG(); gAtualizaPres(pid); gEmit({ k: "lista", lista: gLista() }); gEmit({ k: "membros", gid: g.id });
+  };
+  s.on("g_sair", (d, cb) => { const r = gAck(cb); if (!guildaDe(s.data.pid)) return r({ ok: false, m: "Você não tem guilda." }); gSair(s.data.pid); r({ ok: true }); });
+  s.on("g_expulsar", (d, cb) => {
+    const r = gAck(cb), g = guildaDe(s.data.pid), alvo = String((d && d.id) || "").slice(0, 8);
+    if (!g || g.lider !== s.data.pid) return r({ ok: false, m: "Só o líder expulsa." });
+    if (alvo === s.data.pid || !g.membros.some(m => m.id === alvo)) return r({ ok: false, m: "Membro inválido." });
+    gSair(alvo); gEmit({ k: "expulso", para: alvo }); r({ ok: true });
   });
-  s.on("bans", (d, cb) => {
-    const r = typeof cb === "function" ? cb : () => {};
-    if (!soAdm(cb)) return;
-    limparBans();
-    r({ ok: true, lista: bans.map((b, i) => ({ i, n: b.n, ate: b.ate, m: b.m })) });
+  const matOk = m => { const o = {}; if (!m || typeof m !== "object") return o; let c = 0; for (const k of Object.keys(m)) { if (c++ >= 14) break; if (!/^[a-z0-9_]{1,14}$/.test(k)) continue; const q = Math.max(0, Math.min(99999, Math.round(Number(m[k]) || 0))); if (q) o[k] = q; } return o; };
+  s.on("g_bau_dep", (d, cb) => {
+    const r = gAck(cb), g = guildaDe(s.data.pid); if (!g) return r({ ok: false, m: "Você não tem guilda." });
+    const ouro = Math.max(0, Math.min(9999999, Math.round(Number(d && d.ouro) || 0))), mats = matOk(d && d.mats);
+    g.ouro = Math.min(99999999, g.ouro + ouro);
+    for (const k of Object.keys(mats)) g.mats[k] = Math.min(999999, (g.mats[k] || 0) + mats[k]);
+    salvarG(); r({ ok: true, g: gPub(g) });
   });
-  s.on("disconnect", () => { TN.fila = TN.fila.filter(f => f.sid !== s.id); if (TN.atual && TN.atual.vivos.has(s.id)) { TN.atual.vivos.delete(s.id); tCheca(); } for (const [k, sid] of admPorCodigo) if (sid === s.id) admPorCodigo.delete(k); sair(s); });
-});
-
-servidor.listen(PORT, () => console.log("Reinos Online na porta " + PORT));
+  s.on("g_bau_ret", (d, cb) => {
+    const r = gAck(cb), g = guildaDe(s.data.pid);
+    if (!g || g.lider !== s.data.pid) return r({ ok: false, m: "Só o líder retira do baú." });
+    cons
